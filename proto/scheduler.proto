@@ -1,0 +1,160 @@
+// Pulse scheduler control-plane contract.
+//
+// The canonical transport is HTTP/2 (h2c) + JSON implemented in pkg/api, which mirrors this file 1:1:
+// every RPC is served at POST /pulse.v1.SchedulerService/<Method>, request/response bodies use the
+// proto field names below (protojson UseProtoNames), bytes are base64 and timestamps are RFC 3339.
+// `make proto` generates gRPC stubs into pkg/api/pb when protoc-gen-go and protoc-gen-go-grpc are present.
+syntax = "proto3";
+
+package pulse.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/imoudgil/pulse-scheduler/pkg/api/pb;pb";
+
+service SchedulerService {
+  // SubmitJob enqueues a job. Submissions are deduplicated by idempotency_key.
+  // Errors: QUEUE_FULL (backpressure), DUPLICATE_IDEMPOTENCY_KEY (same key, different payload), NOT_LEADER.
+  rpc SubmitJob(SubmitJobRequest) returns (SubmitJobResponse);
+  // GetJob reads a job; served by every scheduler replica.
+  rpc GetJob(GetJobRequest) returns (GetJobResponse);
+  // CancelJob moves a non-terminal job to CANCELLED. Errors: INVALID_TRANSITION, NOT_FOUND, NOT_LEADER.
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+  // RegisterWorker upserts a worker and its in-flight capacity.
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  // Heartbeat renews the leases of every attempt the worker is still executing.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  // PollAssignments long-polls for leased work, bounded by the worker's free capacity.
+  rpc PollAssignments(PollAssignmentsRequest) returns (PollAssignmentsResponse);
+  // AckResult commits the outcome of an attempt. Only the current, unexpired lease holder may commit.
+  rpc AckResult(AckResultRequest) returns (AckResultResponse);
+}
+
+enum JobStatus {
+  JOB_STATUS_UNSPECIFIED = 0;
+  PENDING = 1;
+  LEASED = 2;
+  RUNNING = 3;
+  SUCCEEDED = 4;
+  FAILED_RETRYABLE = 5;
+  DEAD_LETTER = 6;
+  CANCELLED = 7;
+}
+
+enum AttemptOutcome {
+  ATTEMPT_OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_SUCCEEDED = 1;
+  OUTCOME_FAILED = 2;
+  // OUTCOME_RELEASED hands the lease back during a graceful drain without counting as a failure.
+  OUTCOME_RELEASED = 3;
+}
+
+message Job {
+  string id = 1;
+  string idempotency_key = 2;
+  string type = 3;
+  bytes payload = 4;
+  JobStatus status = 5;
+  int32 attempts = 6;
+  int32 max_attempts = 7;
+  int64 timeout_ms = 8;
+  google.protobuf.Timestamp available_at = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+  google.protobuf.Timestamp finished_at = 12;
+  string lease_owner = 13;
+  google.protobuf.Timestamp lease_expires_at = 14;
+  string current_attempt_id = 15;
+  int64 fencing_token = 16;
+  bytes result = 17;
+  string last_error = 18;
+}
+
+message SubmitJobRequest {
+  string idempotency_key = 1;
+  string type = 2;
+  bytes payload = 3;
+  int32 max_attempts = 4;
+  int64 timeout_ms = 5;
+  int64 delay_ms = 6;
+}
+
+message SubmitJobResponse {
+  Job job = 1;
+  // created is false when the idempotency key matched an existing job.
+  bool created = 2;
+}
+
+message GetJobRequest { string job_id = 1; }
+message GetJobResponse { Job job = 1; }
+
+message CancelJobRequest { string job_id = 1; }
+message CancelJobResponse { Job job = 1; }
+
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string addr = 2;
+  int32 capacity = 3;
+}
+
+message RegisterWorkerResponse {
+  int64 lease_ttl_ms = 1;
+  int64 heartbeat_interval_ms = 2;
+  int64 fencing_token = 3;
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  repeated string active_attempt_ids = 2;
+}
+
+message HeartbeatResponse {
+  repeated string renewed_attempt_ids = 1;
+  // lost_attempt_ids lost their lease (expired, reassigned or cancelled); the worker must abort them.
+  repeated string lost_attempt_ids = 2;
+  int64 lease_ttl_ms = 3;
+}
+
+message PollAssignmentsRequest {
+  string worker_id = 1;
+  int32 max_assignments = 2;
+  int64 wait_ms = 3;
+}
+
+message Assignment {
+  string attempt_id = 1;
+  string job_id = 2;
+  string type = 3;
+  bytes payload = 4;
+  int32 attempt_no = 5;
+  int64 timeout_ms = 6;
+  google.protobuf.Timestamp lease_expires_at = 7;
+  int64 fencing_token = 8;
+}
+
+message PollAssignmentsResponse { repeated Assignment assignments = 1; }
+
+message AckResultRequest {
+  string worker_id = 1;
+  string attempt_id = 2;
+  string job_id = 3;
+  AttemptOutcome outcome = 4;
+  bytes result = 5;
+  string error = 6;
+  bool retryable = 7;
+}
+
+message AckResultResponse {
+  JobStatus job_status = 1;
+  // duplicate is true when this attempt had already been committed with the same outcome.
+  bool duplicate = 2;
+}
+
+// Error is the JSON error envelope returned with non-2xx HTTP status codes.
+message Error {
+  // One of: INVALID_ARGUMENT, NOT_FOUND, NOT_LEADER, QUEUE_FULL, INVALID_TRANSITION,
+  // DUPLICATE_IDEMPOTENCY_KEY, LEASE_EXPIRED, STALE_FENCING_TOKEN, UNKNOWN_WORKER, UNAVAILABLE, INTERNAL.
+  string code = 1;
+  string message = 2;
+  string leader_hint = 3;
+}
