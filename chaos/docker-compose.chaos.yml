@@ -1,0 +1,124 @@
+# Real multi-container chaos environment for chaos/run_chaos.py:
+#   2 schedulers (PostgreSQL store + etcd election), 3 workers, PostgreSQL 16, etcd 3.5.
+# Schedulers and workers get CAP_NET_ADMIN so the driver can apply `tc netem` inside them. etcd lives on its own
+# `coord` network, so disconnecting a scheduler from it creates a live zombie leader that can still reach
+# PostgreSQL and the workers (true split-brain).
+#
+#   docker compose -f chaos/docker-compose.chaos.yml -p pulse-chaos up -d --build --wait
+#   python3 chaos/run_chaos.py --mode docker --no-build
+name: pulse-chaos
+
+x-scheduler: &scheduler
+  build:
+    context: ..
+    target: scheduler
+  image: pulse-scheduler:chaos
+  cap_add: [NET_ADMIN]
+  restart: "no"
+  networks: [pulse, coord]
+  depends_on:
+    postgres: { condition: service_healthy }
+    etcd: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/readyz"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+
+x-scheduler-env: &scheduler-env
+  PULSE_LISTEN: ":8080"
+  PULSE_STORE: postgres
+  PULSE_POSTGRES_DSN: postgres://pulse:pulse@postgres:5432/pulse?sslmode=disable
+  PULSE_MIGRATE: "true"
+  PULSE_ELECTOR: etcd
+  PULSE_ETCD_ENDPOINTS: http://etcd:2379
+  PULSE_ELECTION_TTL: 2s
+  PULSE_LEASE_TTL: 6s
+  PULSE_SWEEP_INTERVAL: 200ms
+  PULSE_RETRY_BASE: 100ms
+  PULSE_RETRY_MAX: 2s
+  PULSE_LOG_LEVEL: info
+
+x-worker: &worker
+  build:
+    context: ..
+    target: worker
+  image: pulse-worker:chaos
+  cap_add: [NET_ADMIN]
+  restart: "no"
+  networks: [pulse]
+  depends_on:
+    scheduler-1: { condition: service_healthy }
+    scheduler-2: { condition: service_healthy }
+  environment: &worker-env
+    PULSE_SCHEDULER_ENDPOINTS: http://scheduler-1:8080,http://scheduler-2:8080
+    PULSE_CONCURRENCY: "8"
+    PULSE_POLL_WAIT: 1s
+    PULSE_DRAIN_TIMEOUT: 10s
+    PULSE_LISTEN: ":9090"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pulse
+      POSTGRES_PASSWORD: pulse
+      POSTGRES_DB: pulse
+    volumes:
+      - ../migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    networks: [pulse]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulse -d pulse"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.17
+    command:
+      - etcd
+      - --name=etcd
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd:2380
+      - --initial-cluster=etcd=http://etcd:2380
+    networks: [coord]
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 1s
+      timeout: 2s
+      retries: 60
+
+  scheduler-1:
+    <<: *scheduler
+    environment:
+      <<: *scheduler-env
+      PULSE_NODE_ID: scheduler-1
+      PULSE_ADVERTISE_ADDR: http://scheduler-1:8080
+    ports: ["8081:8080"]
+
+  scheduler-2:
+    <<: *scheduler
+    environment:
+      <<: *scheduler-env
+      PULSE_NODE_ID: scheduler-2
+      PULSE_ADVERTISE_ADDR: http://scheduler-2:8080
+    ports: ["8082:8080"]
+
+  worker-1:
+    <<: *worker
+    environment: { <<: *worker-env, PULSE_WORKER_ID: worker-1 }
+
+  worker-2:
+    <<: *worker
+    environment: { <<: *worker-env, PULSE_WORKER_ID: worker-2 }
+
+  worker-3:
+    <<: *worker
+    environment: { <<: *worker-env, PULSE_WORKER_ID: worker-3 }
+
+networks:
+  pulse: {}
+  coord: {}

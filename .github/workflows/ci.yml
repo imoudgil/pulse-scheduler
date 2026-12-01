@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: vet / build / race tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: pulse
+          POSTGRES_PASSWORD: pulse
+          POSTGRES_DB: pulse
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U pulse -d pulse"
+          --health-interval 2s --health-timeout 2s --health-retries 30
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.17
+        env:
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+        ports: ["2379:2379"]
+    env:
+      PULSE_POSTGRES_DSN: postgres://pulse:pulse@127.0.0.1:5432/pulse?sslmode=disable
+      PULSE_ETCD_ENDPOINTS: http://127.0.0.1:2379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go mod verify
+        run: go mod verify
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build ./...
+      - name: go test -race -cover
+        run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.txt ./...
+      - name: coverage summary
+        run: go tool cover -func=coverage.txt | tail -1
+      - name: chaos driver syntax
+        run: python3 -m py_compile chaos/run_chaos.py
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: build scheduler image
+        run: docker build --target scheduler -t pulse-scheduler:ci .
+      - name: build worker image
+        run: docker build --target worker -t pulse-worker:ci .
+
+  chaos-e2e:
+    name: docker chaos (kill / pause / partition / netem)
+    if: github.event_name == 'workflow_dispatch'
+    needs: [test, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: run chaos driver
+        run: python3 chaos/run_chaos.py --mode docker --jobs 1000 --report chaos-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chaos-report
+          path: chaos-report.json
