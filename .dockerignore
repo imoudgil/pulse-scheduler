@@ -1,0 +1,7 @@
+bin/
+.git/
+.github/
+*.out
+*.test
+coverage*
+chaos/*.json
