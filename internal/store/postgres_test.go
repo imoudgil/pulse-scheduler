@@ -41,6 +41,10 @@ func TestPostgresSchemaGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool := s.(*pgStore).pool
+	var idle string
+	if err := pool.QueryRow(ctx, `SELECT current_setting('idle_in_transaction_session_timeout')`).Scan(&idle); err != nil || idle != "5s" {
+		t.Fatalf("store sessions must default idle_in_transaction_session_timeout=5s (frozen-zombie guard), got %q %v", idle, err)
+	}
 	if _, err := pool.Exec(ctx, `UPDATE jobs SET status = 'SUCCEEDED', finished_at = now() WHERE id = $1::uuid`, j.ID); err == nil {
 		t.Fatal("trigger must reject PENDING -> SUCCEEDED")
 	}
@@ -66,12 +70,54 @@ func TestPostgresSchemaGuards(t *testing.T) {
 	}
 }
 
+// TestPostgresFrozenZombieTransactionCannotBlockFailover (audit regression): a leader frozen (GC pause, SIGSTOP,
+// docker pause) while idle inside a fenced transaction holds FOR SHARE on fencing_state. The new leader's
+// AdvanceFencingToken needs FOR UPDATE on that row; without idle_in_transaction_session_timeout it would block
+// until the zombie woke up. The store sets that timeout, so failover completes and the zombie's session dies.
+func TestPostgresFrozenZombieTransactionCannotBlockFailover(t *testing.T) {
+	dsn := os.Getenv("PULSE_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("PULSE_POSTGRES_DSN not set")
+	}
+	s := newPGStoreWith(t, dsn, map[string]string{"idle_in_transaction_session_timeout": "1000"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := s.AdvanceFencingToken(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	zombie, err := s.(*pgStore).pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = zombie.Rollback(context.Background()) }()
+	var ok bool
+	if err := zombie.QueryRow(ctx, `SELECT pulse_fence(1)`).Scan(&ok); err != nil || !ok {
+		t.Fatalf("zombie fence: %v %v", ok, err)
+	}
+	// The zombie now "freezes" while holding the lock. The new leader registers its term.
+	start := time.Now()
+	prev, err := s.AdvanceFencingToken(ctx, 2)
+	waited := time.Since(start)
+	if err != nil || prev != 1 {
+		t.Fatalf("new leader blocked or failed: prev=%d err=%v after %v", prev, err, waited)
+	}
+	if waited < 500*time.Millisecond || waited > 8*time.Second {
+		t.Fatalf("fence took %v; expected to wait for the zombie session to be terminated (~1s)", waited)
+	}
+	if _, err := zombie.Exec(ctx, `SELECT 1`); err == nil {
+		t.Fatal("the frozen zombie's session must have been terminated")
+	}
+	t.Logf("new leader fenced after %v while a frozen zombie held the fencing row", waited)
+}
+
 type pgStore struct {
 	*store.Postgres
 	pool *pgxpool.Pool
 }
 
-func newPGStore(t *testing.T, dsn string) store.Store {
+func newPGStore(t *testing.T, dsn string) store.Store { return newPGStoreWith(t, dsn, nil) }
+
+func newPGStoreWith(t *testing.T, dsn string, params map[string]string) store.Store {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -89,6 +135,9 @@ func newPGStore(t *testing.T, dsn string) store.Store {
 		t.Fatal(err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	for k, v := range params {
+		cfg.ConnConfig.RuntimeParams[k] = v
+	}
 	cfg.MaxConns = 32
 	pg, err := store.NewPostgresFromConfig(ctx, cfg)
 	if err != nil {

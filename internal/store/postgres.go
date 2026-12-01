@@ -33,8 +33,21 @@ func NewPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 	return NewPostgresFromConfig(ctx, cfg)
 }
 
+// sessionDefaults bound how long a frozen or partitioned process can hold row locks. A paused zombie leader
+// that is idle inside a transaction (holding FOR SHARE on fencing_state) would otherwise block the new leader's
+// fence forever; Postgres terminates such sessions after idle_in_transaction_session_timeout.
+var sessionDefaults = map[string]string{
+	"idle_in_transaction_session_timeout": "5000",
+	"statement_timeout":                   "30000",
+}
+
 // NewPostgresFromConfig connects with an explicit pool configuration.
 func NewPostgresFromConfig(ctx context.Context, cfg *pgxpool.Config) (*Postgres, error) {
+	for k, v := range sessionDefaults {
+		if _, ok := cfg.ConnConfig.RuntimeParams[k]; !ok {
+			cfg.ConnConfig.RuntimeParams[k] = v
+		}
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres pool: %w", err)

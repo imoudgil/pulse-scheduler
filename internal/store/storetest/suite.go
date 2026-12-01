@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +42,7 @@ func Run(t *testing.T, newStore Factory) {
 		{"DelayedAvailability", testDelay},
 		{"RenewVersusReapRaceHasSingleWinner", testRenewReapRace},
 		{"InvalidTransitionsRejected", testInvalidTransitions},
+		{"ConcurrentMixedOperationsKeepInvariants", testConcurrentMixed},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -558,5 +561,156 @@ func testInvalidTransitions(t *testing.T, s store.Store) {
 	}
 	if j := must(s.GetJob(ctx, l.JobID)); j.Status != model.StatusSucceeded {
 		t.Fatalf("terminal job mutated: %s", j.Status)
+	}
+}
+
+// testConcurrentMixed hammers one store with every mutating operation at once — claims, renewals, all three
+// outcomes, abandoned leases left to expire, the reaper, retry resolution and cancellations — then checks the
+// global invariants. On PostgreSQL this is the lock-ordering / deadlock regression test: any error other than the
+// expected sentinels (e.g. SQLSTATE 40P01 deadlock_detected) fails it.
+func testConcurrentMixed(t *testing.T, s store.Store) {
+	const workers, capacity, jobs = 6, 3, 150
+	wmap := map[string]int{}
+	for i := 0; i < workers; i++ {
+		wmap[fmt.Sprintf("w%d", i)] = capacity
+	}
+	ctx := setup(t, s, wmap)
+	ids := make([]string, jobs)
+	for i := range ids {
+		ids[i] = mustJob(s.CreateJob(ctx, tok, spec(fmt.Sprintf("mix-%d", i)), store.CreateOptions{})).ID
+	}
+	var (
+		wg       sync.WaitGroup
+		stop     atomic.Bool
+		mu       sync.Mutex
+		failures []error
+	)
+	expected := func(err error) bool {
+		return err == nil || errors.Is(err, model.ErrLeaseExpired) || errors.Is(err, model.ErrInvalidTransition)
+	}
+	fail := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		failures = append(failures, err)
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(uint64(w), 42))
+			id := fmt.Sprintf("w%d", w)
+			for !stop.Load() {
+				ls, err := s.ClaimPendingJobs(ctx, tok, store.ClaimRequest{WorkerID: id, Limit: 1 + rng.IntN(capacity),
+					LeaseTTL: time.Duration(20+rng.IntN(200)) * time.Millisecond})
+				if err != nil {
+					fail(fmt.Errorf("claim: %w", err))
+					return
+				}
+				for _, l := range ls {
+					var err error
+					switch r := rng.IntN(10); {
+					case r == 0: // abandon: the reaper must reclaim it
+						continue
+					case r <= 2:
+						_, err = s.RenewLeases(ctx, tok, store.RenewRequest{WorkerID: id, AttemptIDs: []string{l.AttemptID}, LeaseTTL: 100 * time.Millisecond})
+						if err == nil {
+							_, err = s.CompleteAttempt(ctx, tok, done(l, id, model.OutcomeSucceeded))
+						}
+					case r <= 3:
+						_, err = s.CompleteAttempt(ctx, tok, done(l, id, model.OutcomeFailed))
+					case r <= 4:
+						_, err = s.CompleteAttempt(ctx, tok, done(l, id, model.OutcomeReleased))
+					default:
+						_, err = s.CompleteAttempt(ctx, tok, done(l, id, model.OutcomeSucceeded))
+					}
+					if !expected(err) {
+						fail(fmt.Errorf("worker %s: %w", id, err))
+					}
+				}
+				time.Sleep(time.Duration(rng.IntN(3)) * time.Millisecond)
+			}
+		}(w)
+	}
+	wg.Add(2)
+	go func() { // reaper + retry resolver (the dispatcher's sweeper)
+		defer wg.Done()
+		for !stop.Load() {
+			if _, err := s.ReapExpiredLeases(ctx, tok, 50); err != nil {
+				fail(fmt.Errorf("reap: %w", err))
+				return
+			}
+			rs, err := s.ListRetryable(ctx, 50)
+			if err != nil {
+				fail(fmt.Errorf("list retryable: %w", err))
+				return
+			}
+			var res []store.Resolution
+			for _, j := range rs {
+				res = append(res, store.Resolution{JobID: j.ID, ExpectedAttempts: j.Attempts, DeadLetter: j.Attempts >= j.MaxAttempts})
+			}
+			if _, err := s.ResolveRetryable(ctx, tok, res); err != nil {
+				fail(fmt.Errorf("resolve: %w", err))
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	go func() { // cancellations racing everything else
+		defer wg.Done()
+		rng := rand.New(rand.NewPCG(7, 7))
+		for !stop.Load() {
+			if _, err := s.CancelJob(ctx, tok, ids[rng.IntN(len(ids))]); !expected(err) {
+				fail(fmt.Errorf("cancel: %w", err))
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+	time.Sleep(1500 * time.Millisecond)
+	stop.Store(true)
+	wg.Wait()
+	if len(failures) > 0 {
+		t.Fatalf("%d unexpected errors under concurrency, first: %v", len(failures), failures[0])
+	}
+	if st := must(s.Stats(ctx)); st.Total() != jobs {
+		t.Fatalf("want %d jobs, got %d", jobs, st.Total())
+	}
+	active := map[string]int{}
+	terminal := 0
+	for _, id := range ids {
+		j := must(s.GetJob(ctx, id))
+		atts := must(s.ListAttempts(ctx, id))
+		succ, live := 0, 0
+		for _, a := range atts {
+			if a.Status == model.AttemptSucceeded {
+				succ++
+			}
+			if !a.Status.IsFinal() {
+				live++
+				if a.ID != j.CurrentAttemptID || !j.Status.IsLeased() {
+					t.Fatalf("job %s (%s): live attempt %s is not its current lease", id, j.Status, a.ID)
+				}
+			}
+		}
+		if succ > 1 || (j.Status == model.StatusSucceeded) != (succ == 1) {
+			t.Fatalf("job %s: status %s with %d successful attempts", id, j.Status, succ)
+		}
+		if j.Status.IsLeased() {
+			if live != 1 || j.LeaseOwner == "" {
+				t.Fatalf("leased job %s has %d live attempts, owner %q", id, live, j.LeaseOwner)
+			}
+			active[j.LeaseOwner]++
+		}
+		if j.Status.IsTerminal() {
+			terminal++
+		}
+	}
+	for w, n := range active {
+		if n > capacity {
+			t.Fatalf("worker %s holds %d leases, capacity %d", w, n, capacity)
+		}
+	}
+	if terminal == 0 {
+		t.Fatal("no job reached a terminal state; the workload did not exercise the store")
 	}
 }

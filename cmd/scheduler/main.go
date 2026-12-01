@@ -72,7 +72,13 @@ func run(args []string) error {
 	switch *electorKind {
 	case "memory":
 		log.Warn("memory elector: leadership is process-local, run a single replica (use --elector=etcd for HA)")
-		el = election.NewMemoryCluster().NewElector(*nodeID, *advertise, *electionTTL)
+		cur, err := st.CurrentFencingToken(ctx)
+		if err != nil {
+			return fmt.Errorf("read fencing token: %w", err)
+		}
+		mc := election.NewMemoryCluster()
+		mc.SeedToken(cur) // a restarted single replica must issue tokens newer than the persisted ones
+		el = mc.NewElector(*nodeID, *advertise, *electionTTL)
 	case "etcd":
 		el, err = election.NewEtcdElector(election.EtcdConfig{
 			Endpoints: cli.SplitList(*etcdEPs), Prefix: *prefix, NodeID: *nodeID, Addr: *advertise, TTL: *electionTTL,

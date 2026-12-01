@@ -43,6 +43,8 @@ type Config struct {
 	// MaxPollWait caps long-poll waits (default 5s); PollRecheck is the claim re-check period (default 50ms).
 	MaxPollWait time.Duration
 	PollRecheck time.Duration
+	// MaxAssignmentsPerPoll caps leases returned by one poll regardless of worker-supplied limits (default 256).
+	MaxAssignmentsPerPoll int
 	// WorkerGCAfter prunes workers silent for longer than this with no active lease (default 10m).
 	WorkerGCAfter time.Duration
 	// CampaignRetry is the pause after a failed campaign (default 500ms).
@@ -76,6 +78,9 @@ func (c *Config) applyDefaults() {
 	def(&c.ResignTimeout, 2*time.Second)
 	if c.SweepBatch <= 0 {
 		c.SweepBatch = 256
+	}
+	if c.MaxAssignmentsPerPoll <= 0 {
+		c.MaxAssignmentsPerPoll = 256
 	}
 	switch {
 	case c.MaxBacklog == 0:
@@ -187,7 +192,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 			}
 			continue
 		}
-		d.lead(ctx, term)
+		fenceErr := d.lead(ctx, term)
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.cfg.ResignTimeout)
 		if err := term.Resign(rctx); err != nil {
 			d.log.Info("resign after step-down failed (lease will expire on its own)", "token", term.Token(), "err", err)
@@ -196,11 +201,17 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		// A term that could not even be fenced (store down, or an elector whose tokens lag the store) must not
+		// turn into a hot campaign/resign loop against etcd and the database.
+		if fenceErr != nil && !sleepCtx(ctx, d.cfg.CampaignRetry) {
+			return nil
+		}
 	}
 }
 
-// lead runs one leadership term until the term ends, the store fences us out, or ctx is cancelled.
-func (d *Dispatcher) lead(parent context.Context, term election.Term) {
+// lead runs one leadership term until the term ends, the store fences us out, or ctx is cancelled. It returns an
+// error only when the term could not be registered with the store at all.
+func (d *Dispatcher) lead(parent context.Context, term election.Term) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	var wg sync.WaitGroup
@@ -224,7 +235,7 @@ func (d *Dispatcher) lead(parent context.Context, term election.Term) {
 		}
 		d.log.Error("could not register fencing token; abandoning term", "token", token, "err", err)
 		cancel(err)
-		return
+		return fmt.Errorf("fence term %d: %w", token, err)
 	}
 	if prev > 0 && prev < token {
 		d.metrics.LeaderFailovers.Inc()
@@ -248,6 +259,7 @@ func (d *Dispatcher) lead(parent context.Context, term election.Term) {
 	cause := context.Cause(ctx)
 	d.log.Info("leadership ended", "token", token, "cause", cause)
 	d.emit(LeadershipEvent{NodeID: d.cfg.NodeID, Leader: false, Token: token, At: time.Now(), Cause: cause})
+	return nil
 }
 
 func (d *Dispatcher) emit(ev LeadershipEvent) {

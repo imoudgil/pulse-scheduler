@@ -27,6 +27,14 @@ func NewMemoryCluster() *MemoryCluster {
 	return &MemoryCluster{partitioned: make(map[string]bool), changed: make(chan struct{})}
 }
 
+// SeedToken raises the token counter to at least t, so terms issued by a freshly started in-memory election are
+// newer than every token a persistent store has already seen (single-replica mode on PostgreSQL).
+func (c *MemoryCluster) SeedToken(t model.FencingToken) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.token = max(c.token, t)
+}
+
 func (c *MemoryCluster) broadcastLocked() {
 	close(c.changed)
 	c.changed = make(chan struct{})

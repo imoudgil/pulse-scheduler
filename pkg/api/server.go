@@ -27,6 +27,7 @@ func NewServer(addr string, handler http.Handler) *http.Server {
 		Handler:           handler,
 		Protocols:         Protocols(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second, // bounds slow request bodies; long-poll responses are not affected
 		IdleTimeout:       2 * time.Minute,
 	}
 }

@@ -142,6 +142,8 @@ func (d *Dispatcher) PollAssignments(ctx context.Context, req *api.PollAssignmen
 	if req.MaxAssignments <= 0 {
 		return resp, nil
 	}
+	// Worker-supplied limits (registered capacity, max_assignments) are untrusted: bound the response size.
+	limit := min(int(req.MaxAssignments), d.cfg.MaxAssignmentsPerPoll)
 	wait := min(max(time.Duration(req.WaitMs)*time.Millisecond, 0), d.cfg.MaxPollWait)
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
@@ -150,10 +152,16 @@ func (d *Dispatcher) PollAssignments(ctx context.Context, req *api.PollAssignmen
 	for {
 		wake := d.wake.Wait() // subscribe before claiming so a concurrent submit cannot be missed
 		leases, err := d.store.ClaimPendingJobs(lctx, ls.token, store.ClaimRequest{
-			WorkerID: req.WorkerID, Limit: int(req.MaxAssignments), LeaseTTL: d.cfg.LeaseTTL,
+			WorkerID: req.WorkerID, Limit: limit, LeaseTTL: d.cfg.LeaseTTL,
 		})
 		if err := d.fenced(ls, "claim pending jobs", err); err != nil {
 			return nil, d.leadershipEnded(ctx, ls, err)
+		}
+		if len(leases) > 0 && ctx.Err() != nil {
+			// The poller went away while the claim committed: nobody will run these leases. Hand them back now
+			// instead of letting them sit until lease expiry.
+			d.releaseOrphaned(ctx, ls, leases)
+			return nil, ctx.Err()
 		}
 		if len(leases) > 0 {
 			now := time.Now()
@@ -175,6 +183,21 @@ func (d *Dispatcher) PollAssignments(ctx context.Context, req *api.PollAssignmen
 			return nil, d.leadershipEnded(ctx, ls, lctx.Err())
 		}
 	}
+}
+
+func (d *Dispatcher) releaseOrphaned(ctx context.Context, ls *leaderState, leases []model.Lease) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	for _, l := range leases {
+		_, err := d.store.CompleteAttempt(rctx, ls.token, model.Completion{
+			AttemptID: l.AttemptID, JobID: l.JobID, WorkerID: l.WorkerID, Outcome: model.OutcomeReleased,
+			Error: "poller disconnected before receiving the lease",
+		})
+		if err = d.fenced(ls, "release orphaned lease", err); err != nil {
+			d.log.Warn("could not release orphaned lease; it will expire", "job_id", l.JobID, "err", err)
+		}
+	}
+	d.wake.Broadcast()
 }
 
 // AckResult implements api.SchedulerService.
